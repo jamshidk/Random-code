@@ -6,10 +6,10 @@ from sklearn.model_selection import train_test_split, StratifiedKFold, learning_
 from sklearn.preprocessing import StandardScaler, LabelEncoder
 from sklearn.metrics import classification_report, confusion_matrix, roc_auc_score, log_loss
 from sklearn.calibration import calibration_curve
-import tensorflow as tf
-import keras
-from keras import layers, regularizers, callbacks
-from keras.utils import to_categorical
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import TensorDataset, DataLoader
 import warnings
 warnings.filterwarnings('ignore')
 
@@ -17,19 +17,10 @@ warnings.filterwarnings('ignore')
 RANDOM_STATE = 42
 random.seed(RANDOM_STATE)
 np.random.seed(RANDOM_STATE)
-tf.random.set_seed(RANDOM_STATE)
+torch.manual_seed(RANDOM_STATE)
 
-def report_hardware():
-    print("=== Hardware / Environment ===")
-    print("OS:", platform.platform())
-    print("Python:", platform.python_version())
-    print("CPU cores:", psutil.cpu_count(logical=True))
-    print("RAM (GB):", round(psutil.virtual_memory().total / 1e9, 2))
-    print("TensorFlow:", tf.__version__)
-    print("GPU Available:", len(tf.config.list_physical_devices('GPU')) > 0)
-    if len(tf.config.list_physical_devices('GPU')) > 0:
-        print("GPU:", tf.config.list_physical_devices('GPU')[0].name)
-    print("=" * 30)
+# Ensure output directory exists for saving plots
+os.makedirs('outputs', exist_ok=True)
 
 def target_encoding_cv(X_train, X_val, y_train, categorical_cols, smoothing=10):
     """Target encoding with cross-validation to prevent overfitting"""
@@ -71,40 +62,129 @@ def frequency_encoding(X_train, X_val, categorical_cols):
     return X_train_encoded, X_val_encoded
 
 def create_mlp_model(input_dim, num_classes, architecture, l2_reg=1e-4, dropout_rate=0.1):
-    """Create MLP model with specified architecture"""
-    model = keras.Sequential()
-    
-    # Input layer
-    model.add(layers.Dense(architecture[0], 
-                          input_dim=input_dim,
-                          activation='relu',
-                          kernel_regularizer=regularizers.l2(l2_reg),
-                          dtype='float32',
-                          kernel_initializer='he_normal'))
-    if dropout_rate > 0:
-        model.add(layers.Dropout(dropout_rate))
-    
-    # Hidden layers
-    for units in architecture[1:]:
-        model.add(layers.Dense(units,
-                              activation='relu',
-                              kernel_regularizer=regularizers.l2(l2_reg),
-                              dtype='float32',
-                              kernel_initializer='he_normal'))
+    """Create MLP model with specified architecture in PyTorch."""
+    layers_list = []
+    in_features = input_dim
+    for i, units in enumerate(architecture):
+        layers_list.append(nn.Linear(in_features, units))
+        layers_list.append(nn.ReLU())
         if dropout_rate > 0:
-            model.add(layers.Dropout(dropout_rate))
-    
+            layers_list.append(nn.Dropout(p=dropout_rate))
+        in_features = units
     # Output layer
-    if num_classes == 2:
-        model.add(layers.Dense(1, activation='sigmoid', dtype='float32'))
-    else:
-        model.add(layers.Dense(num_classes, activation='softmax', dtype='float32'))
-    
+    out_units = 1 if num_classes == 2 else num_classes
+    layers_list.append(nn.Linear(in_features, out_units))
+    model = nn.Sequential(*layers_list)
     return model
 
 def count_parameters(model):
     """Count trainable parameters in the model"""
-    return model.count_params()
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+def get_device():
+    if torch.backends.mps.is_available():
+        return torch.device('mps')
+    return torch.device('cpu')
+
+class SimpleHistory:
+    def __init__(self):
+        self.history = {
+            'loss': [],
+            'val_loss': [],
+            'binary_accuracy': [],
+            'val_binary_accuracy': [],
+        }
+
+def train_torch_model(model, X_train, y_train, X_val, y_val, batch_size=1024, epochs=15, lr=1e-4, weight_decay=0.0, patience=3):
+    device = get_device()
+    model = model.to(device)
+    # Prepare data loaders
+    X_train_t = torch.from_numpy(X_train)
+    y_train_t = torch.from_numpy(y_train.values if hasattr(y_train, 'values') else y_train)
+    X_val_t = torch.from_numpy(X_val)
+    y_val_t = torch.from_numpy(y_val.values if hasattr(y_val, 'values') else y_val)
+    # Ensure correct dtypes
+    X_train_t = X_train_t.float()
+    X_val_t = X_val_t.float()
+    y_train_t = y_train_t.float()
+    y_val_t = y_val_t.float()
+    train_loader = DataLoader(TensorDataset(X_train_t, y_train_t), batch_size=batch_size, shuffle=True)
+    val_loader = DataLoader(TensorDataset(X_val_t, y_val_t), batch_size=batch_size, shuffle=False)
+
+    criterion = nn.BCEWithLogitsLoss()
+    optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+
+    history = SimpleHistory()
+    best_val_loss = float('inf')
+    best_state = None
+    wait = 0
+
+    for epoch in range(epochs):
+        model.train()
+        running_loss = 0.0
+        running_correct = 0
+        running_count = 0
+        for xb, yb in train_loader:
+            xb = xb.to(device)
+            yb = yb.to(device)
+            optimizer.zero_grad()
+            logits = model(xb).squeeze(-1)
+            loss = criterion(logits, yb)
+            loss.backward()
+            optimizer.step()
+            running_loss += loss.item() * xb.size(0)
+            preds = (torch.sigmoid(logits) > 0.5).long()
+            running_correct += (preds.cpu() == yb.long().cpu()).sum().item()
+            running_count += xb.size(0)
+        train_loss = running_loss / running_count
+        train_acc = running_correct / running_count
+
+        model.eval()
+        val_loss_sum = 0.0
+        val_correct = 0
+        val_count = 0
+        with torch.no_grad():
+            for xb, yb in val_loader:
+                xb = xb.to(device)
+                yb = yb.to(device)
+                logits = model(xb).squeeze(-1)
+                loss = criterion(logits, yb)
+                val_loss_sum += loss.item() * xb.size(0)
+                preds = (torch.sigmoid(logits) > 0.5).long()
+                val_correct += (preds.cpu() == yb.long().cpu()).sum().item()
+                val_count += xb.size(0)
+        val_loss = val_loss_sum / val_count
+        val_acc = val_correct / val_count
+
+        history.history['loss'].append(train_loss)
+        history.history['val_loss'].append(val_loss)
+        history.history['binary_accuracy'].append(train_acc)
+        history.history['val_binary_accuracy'].append(val_acc)
+
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+            wait = 0
+        else:
+            wait += 1
+            if wait >= patience:
+                break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    return model, history
+
+def predict_proba_torch(model, X):
+    device = get_device()
+    model = model.to(device)
+    model.eval()
+    X_t = torch.from_numpy(X).float().to(device)
+    probs = []
+    with torch.no_grad():
+        for i in range(0, X_t.size(0), 4096):
+            logits = model(X_t[i:i+4096]).squeeze(-1)
+            probs.append(torch.sigmoid(logits).cpu().numpy())
+    return np.concatenate(probs, axis=0)
 
 def plot_training_history(history, model_name, best_epoch=None):
     """Plot training history with early stopping marker"""
@@ -159,50 +239,22 @@ def plot_calibration_curve_binary(y_true, y_prob, model_name, n_bins=10):
 
 def neural_network_learning_curve(X, y, architecture, train_sizes, l2_reg=1e-4, dropout_rate=0.1, 
                                  batch_size=1024, epochs=15, model_name="NN"):
-    """Compute learning curve for neural network"""
+    """Compute learning curve for neural network (PyTorch)."""
     train_scores = []
     val_scores = []
-    
     for train_size in train_sizes:
         print(f"Computing learning curve for training size: {train_size}")
-        
-        # Subsample data
         if train_size < len(X):
-            X_sub, _, y_sub, _ = train_test_split(X, y, train_size=train_size, 
-                                                stratify=y, random_state=RANDOM_STATE)
+            X_sub, _, y_sub, _ = train_test_split(X, y, train_size=train_size, stratify=y, random_state=RANDOM_STATE)
         else:
             X_sub, y_sub = X, y
-        
-        # Train-validation split
-        X_train, X_val, y_train, y_val = train_test_split(X_sub, y_sub, test_size=0.2, 
-                                                         stratify=y_sub, random_state=RANDOM_STATE)
-        
-        # Create and train model
-        num_classes = len(np.unique(y)) if len(np.unique(y)) > 2 else 2
-        model = create_mlp_model(X_train.shape[1], num_classes, architecture, l2_reg, dropout_rate)
-        
-        if num_classes == 2:
-            model.compile(optimizer=tf.keras.optimizers.Adam(learning_rate=1e-4, clipnorm=0.5), 
-                         loss='binary_crossentropy', metrics=['binary_accuracy'])
-        else:
-            model.compile(optimizer=tf.keras.optimizers.Adam(learning_rate=1e-4, clipnorm=0.5), 
-                         loss='sparse_categorical_crossentropy', metrics=['accuracy'])
-        
-        # Train model
-        history = model.fit(X_train, y_train, 
-                           validation_data=(X_val, y_val),
-                           epochs=epochs, batch_size=batch_size, 
-                           verbose=0, callbacks=[
-                               callbacks.EarlyStopping(patience=3, restore_best_weights=True)
-                           ])
-        
-        # Evaluate
+        X_train, X_val, y_train, y_val = train_test_split(X_sub, y_sub, test_size=0.2, stratify=y_sub, random_state=RANDOM_STATE)
+        model = create_mlp_model(X_train.shape[1], 2, architecture, l2_reg, dropout_rate)
+        model, history = train_torch_model(model, X_train, y_train, X_val, y_val, batch_size=batch_size, epochs=epochs, lr=1e-4, patience=3)
         train_loss = min(history.history['loss'])
         val_loss = min(history.history['val_loss'])
-        
-        train_scores.append(1 - train_loss)  # Convert to score
+        train_scores.append(1 - train_loss)
         val_scores.append(1 - val_loss)
-    
     return np.array(train_scores), np.array(val_scores)
 
 # 1) Load and prepare data
@@ -232,7 +284,6 @@ if len(X) > MAX_SAMPLES_NN:
     X, _, y, _ = train_test_split(X, y, train_size=MAX_SAMPLES_NN, stratify=y, random_state=RANDOM_STATE)
     print(f"Subsampled to {len(X):,} samples for NN analysis")
 
-report_hardware()
 
 # Identify categorical and numerical columns
 categorical_cols = [
@@ -316,7 +367,7 @@ NUM_CLASSES = 2  # Binary classification
 
 # Architecture comparison - adjusted for binary classification
 architectures = {
-    'Shallow_Wide': [512, 256],     # Larger for binary classification
+    #'Shallow_Wide': [512, 256],     # Larger for binary classification
     'Deep_Narrow': [256, 128, 64, 32]  # Deeper but narrower
 }
 
@@ -341,33 +392,14 @@ for arch_name, architecture in architectures.items():
         print("WARNING: Parameter count exceeds 1M limit!")
         continue
     
-    # Compile model for binary classification
-    model.compile(
-        optimizer=tf.keras.optimizers.Adam(learning_rate=1e-4, clipnorm=0.5),
-        loss='binary_crossentropy',
-        metrics=['binary_accuracy']
-    )
-    
-    # Setup callbacks
-    early_stopping = callbacks.EarlyStopping(
-        monitor='val_loss',
-        patience=PATIENCE,
-        restore_best_weights=True,
-        verbose=1
-    )
-    
-    # Train model
+    # Train model (PyTorch)
     print(f"Training {arch_name}...")
     start_time = time.time()
+    X_tr, X_val, y_tr, y_val = train_test_split(X_train_final, y_train_final, test_size=0.2, stratify=y_train_final, random_state=RANDOM_STATE)
+    model, history = train_torch_model(model, X_tr, y_tr, X_val, y_val, batch_size=BATCH_SIZE, epochs=MAX_EPOCHS, lr=1e-4, patience=PATIENCE)
     
-    history = model.fit(
-        X_train_final, y_train_final,
-        validation_split=0.2,
-        epochs=MAX_EPOCHS,
-        batch_size=BATCH_SIZE,
-        callbacks=[early_stopping],
-        verbose=1
-    )
+    # Save trained model weights
+    torch.save(model.state_dict(), "baseline.pt")
     
     training_time = time.time() - start_time
     
@@ -377,10 +409,14 @@ for arch_name, architecture in architectures.items():
     # Plot training history
     plot_training_history(history, arch_name, best_epoch)
     
-    # Evaluate on test set
-    test_loss, test_accuracy = model.evaluate(X_test_final, y_test_final, verbose=0)
-    y_pred_proba = model.predict(X_test_final, verbose=0).flatten()  # Flatten for binary classification
+    # Evaluate on test set (PyTorch)
+    y_pred_proba = predict_proba_torch(model, X_test_final)
     y_pred = (y_pred_proba > 0.5).astype(int)
+    # compute metrics
+    # test loss (BCE) and accuracy
+    bce = -(y_test_final*np.log(np.clip(y_pred_proba,1e-7,1-1e-7)) + (1-y_test_final)*np.log(np.clip(1-y_pred_proba,1e-7,1-1e-7)))
+    test_loss = float(np.mean(bce))
+    test_accuracy = float(np.mean(y_pred == y_test_final))
     
     # Check for NaN values and handle them
     if np.isnan(y_pred_proba).any():
@@ -438,6 +474,7 @@ else:
         X_train_final, y_train_final, best_architecture, train_sizes, 
         L2_REG, DROPOUT_RATE, BATCH_SIZE, MAX_EPOCHS, best_model_name
     )
+    torch.save(model.state_dict(), "baseline.pt")
 
     # Plot learning curve
     plt.figure(figsize=(10, 6))
@@ -479,29 +516,22 @@ else:
         
         print(f"Testing width {width}: {param_count:,} parameters")
         
-        # Train model
+        # Train model (PyTorch)
         model = create_mlp_model(X_train_final.shape[1], NUM_CLASSES, arch, L2_REG, DROPOUT_RATE)
-        model.compile(optimizer=tf.keras.optimizers.Adam(learning_rate=1e-4, clipnorm=0.5), 
-                     loss='binary_crossentropy', metrics=['binary_accuracy'])
-        
-        # Train with validation split
-        history = model.fit(
-            X_train_final, y_train_final,
-            validation_split=0.2,
-            epochs=MAX_EPOCHS,
-            batch_size=BATCH_SIZE,
-            callbacks=[callbacks.EarlyStopping(patience=PATIENCE, restore_best_weights=True)],
-            verbose=0
-        )
+        X_tr, X_val, y_tr, y_val = train_test_split(X_train_final, y_train_final, test_size=0.2, stratify=y_train_final, random_state=RANDOM_STATE)
+        model, history = train_torch_model(model, X_tr, y_tr, X_val, y_val, batch_size=BATCH_SIZE, epochs=MAX_EPOCHS, lr=1e-4, patience=PATIENCE)
         
         # Check for NaN values in history
         if np.isnan(history.history['loss'][-1]) or np.isnan(history.history['val_loss'][-1]):
             print(f"Warning: Model with width {width} produced NaN. Skipping.")
             continue
         
-        # Evaluate
-        test_loss, test_accuracy = model.evaluate(X_test_final, y_test_final, verbose=0)
-        y_pred_proba = model.predict(X_test_final, verbose=0).flatten()
+        # Evaluate (PyTorch)
+        y_pred_proba = predict_proba_torch(model, X_test_final)
+        bce = -(y_test_final*np.log(np.clip(y_pred_proba,1e-7,1-1e-7)) + (1-y_test_final)*np.log(np.clip(1-y_pred_proba,1e-7,1-1e-7)))
+        test_loss = float(np.mean(bce))
+        y_pred = (y_pred_proba > 0.5).astype(int)
+        test_accuracy = float(np.mean(y_pred == y_test_final))
         
         # Check for NaN predictions
         if np.isnan(y_pred_proba).any():
@@ -603,9 +633,3 @@ if complexity_results:
     print(f"    Parameters: {complexity_results[best_complexity]['parameters']:,}")
     print(f"    ROC-AUC: {complexity_results[best_complexity]['roc_auc']:.4f}")
 
-print(f"\nRecommendations:")
-print(f"  • Neural networks achieve excellent performance on hotel booking data")
-print(f"  • Early stopping essential for generalization")
-print(f"  • Frequency encoding scales well with categorical features")
-print(f"  • Parameter efficiency enables real-time booking systems")
-print(f"  • Binary calibration curves demonstrate reliable probability estimates")
