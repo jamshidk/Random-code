@@ -5,7 +5,7 @@
 ```
 CS-7641/
 ├── neural_network_utils.py       # Data preprocessing & model creation utilities
-├── randomized_optimizers.py      # RO, RHC, SA algorithms
+├── randomized_optimizers.py      # RO, RHC, SA, GA algorithms
 ├── training_utils.py              # Training, validation, prediction functions
 ├── visualization_utils.py         # Plotting and visualization functions
 ├── example_usage.py               # Example script showing how to use modules
@@ -55,16 +55,28 @@ X_train_enc, X_test_enc = frequency_encoding(X_train, X_test, categorical_cols)
 - `randomized_optimization_training()` - Basic randomized optimization
 - `randomized_hill_climbing()` - Hill climbing with restarts
 - `simulated_annealing()` - SA with multiple cooling schedules
+- `genetic_algorithm()` - Population-based evolutionary optimization
 
 **Example:**
 ```python
-from randomized_optimizers import simulated_annealing
+from randomized_optimizers import simulated_annealing, genetic_algorithm
 
 # Train with simulated annealing
 history = simulated_annealing(
     model, train_loader, val_loader, device,
     num_iterations=1000, initial_temp=1.0, final_temp=0.01,
     cooling_schedule='exponential', max_restarts=3
+)
+
+# Train with genetic algorithm
+history = genetic_algorithm(
+    model, train_loader, val_loader, device,
+    num_generations=100, 
+    population_size=20,
+    mutation_rate=0.1, 
+    crossover_rate=0.7,
+    elitism_count=2,
+    tournament_size=3
 )
 ```
 
@@ -226,21 +238,8 @@ def apply_to_new_dataset(csv_path, target_column, categorical_cols, numerical_co
     return model, results
 ```
 
-### Example Datasets You Can Try:
 
-1. **Credit Card Fraud Detection**
-   - https://www.kaggle.com/mlg-ulb/creditcardfraud
-   
-2. **Telecom Churn Prediction**
-   - https://www.kaggle.com/blastchar/telco-customer-churn
-   
-3. **Bank Marketing**
-   - https://archive.ics.uci.edu/ml/datasets/bank+marketing
-
-4. **Titanic Survival**
-   - https://www.kaggle.com/c/titanic
-
-## 🔧 Customization
+## Customization
 
 ### Adding a New Optimizer
 

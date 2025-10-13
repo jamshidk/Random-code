@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import TensorDataset, DataLoader
+from sklearn.metrics import accuracy_score, roc_auc_score, log_loss, classification_report
 
 
 def train_validate(model, optimizer, loss_fn, train_loader, val_loader, epochs, patience, device):
@@ -132,7 +133,7 @@ def predict_proba_torch(model, X_test, device, batch_size=1024):
     return np.array(all_probs)
 
 
-def evaluate_model(model, X_test, y_test, device, batch_size=1024):
+def evaluate_model(model, X_test, y_test, device, batch_size=1024, verbose=True):
     """
     Evaluate a PyTorch model on test data.
     
@@ -142,11 +143,12 @@ def evaluate_model(model, X_test, y_test, device, batch_size=1024):
         y_test: Test labels (numpy array)
         device: Device to run on
         batch_size: Batch size for evaluation
+        verbose: if True, print the results
     
     Returns:
         Dictionary with evaluation metrics
     """
-    from sklearn.metrics import accuracy_score, roc_auc_score, log_loss, classification_report
+    
     
     # Get predictions
     y_pred_proba = predict_proba_torch(model, X_test, device, batch_size)
@@ -165,12 +167,15 @@ def evaluate_model(model, X_test, y_test, device, batch_size=1024):
         'probabilities': y_pred_proba
     }
     
-    print(f"\nTest Results:")
-    print(f"  Accuracy: {accuracy:.4f}")
-    print(f"  ROC-AUC: {roc_auc:.4f}")
-    print(f"  Log Loss: {logloss:.4f}")
-    print(f"\nClassification Report:")
-    print(classification_report(y_test, y_pred))
+    if verbose:
+        print(f"\nTest Results:")
+        print(f"  Accuracy: {accuracy:.4f}")
+        print(f"  ROC-AUC: {roc_auc:.4f}")
+        print(f"  Log Loss: {logloss:.4f}")
+        print(f"\nClassification Report:")
+        print(classification_report(y_test, y_pred))
+    
+
     
     return results
 

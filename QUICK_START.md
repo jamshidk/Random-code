@@ -5,7 +5,7 @@
 Your code has been refactored into **5 modular files** that you can reuse for any dataset:
 
 1. **`neural_network_utils.py`** - Data preprocessing & model creation
-2. **`randomized_optimizers.py`** - RO, RHC, SA algorithms  
+2. **`randomized_optimizers.py`** - RO, RHC, SA, GA algorithms  
 3. **`training_utils.py`** - Training, validation, evaluation
 4. **`visualization_utils.py`** - All plotting functions
 5. **`example_usage.py`** - Complete working example
@@ -28,6 +28,20 @@ This will:
 - Train with simulated annealing  
 - Compare results
 - Generate plots in `outputs/` folder
+
+### Test the Genetic Algorithm
+
+To specifically test the genetic algorithm implementation:
+
+```bash
+python3 test_genetic_algorithm.py
+```
+
+This will:
+- Create a synthetic dataset
+- Test GA with tournament selection
+- Compare different hyperparameter configurations
+- Generate training plots and performance metrics
 
 ## 🎯 Use on Your Own Dataset
 
@@ -109,6 +123,18 @@ model, history = train_validate(
 #     cooling_schedule='exponential'
 # )
 
+# OR (Method C: Genetic Algorithm)
+# from randomized_optimizers import genetic_algorithm
+# history = genetic_algorithm(
+#     model, train_loader, val_loader, DEVICE,
+#     num_generations=50, 
+#     population_size=20,
+#     mutation_rate=0.1, 
+#     crossover_rate=0.7,
+#     elitism_count=2,
+#     tournament_size=3
+# )
+
 # 6. Evaluate
 results = evaluate_model(model, X_test, y_test, DEVICE)
 
@@ -139,10 +165,11 @@ print(f"Test ROC-AUC: {results['roc_auc']:.4f}")
 | File | Purpose | Size |
 |------|---------|------|
 | `neural_network_utils.py` | Data preprocessing, model creation | ~160 lines |
-| `randomized_optimizers.py` | RO, RHC, SA algorithms | ~650 lines |
+| `randomized_optimizers.py` | RO, RHC, SA, GA algorithms | ~825 lines |
 | `training_utils.py` | Training & evaluation | ~200 lines |
 | `visualization_utils.py` | Plotting functions | ~250 lines |
-| `example_usage.py` | Complete working example | ~280 lines |
+| `example_usage.py` | Complete working example | ~320 lines |
+| `test_genetic_algorithm.py` | GA testing & examples | ~300 lines |
 | `Hotel-Booking-NN.py` | Original (still works!) | ~2100 lines |
 
 ## 💡 Tips

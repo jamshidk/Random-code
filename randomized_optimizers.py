@@ -556,6 +556,225 @@ def simulated_annealing(model, train_loader, val_loader, device,
     return history
 
 
-# Note: Genetic Algorithm is more complex and would make this file very large
-# It can be added if needed, or kept in a separate file
+def genetic_algorithm(model, train_loader, val_loader, device,
+                     num_generations=100, population_size=20, 
+                     mutation_rate=0.1, mutation_scale=0.1,
+                     crossover_rate=0.7, elitism_count=2,
+                     tournament_size=3, patience=20):
+    """
+    Genetic Algorithm optimization for frozen neural networks.
+    
+    Evolves neural network parameters through selection, crossover, and mutation.
+    
+    Core GA Components:
+        - Population: Multiple candidate solutions evolved over generations
+        - Selection: Tournament selection to choose parents
+        - Crossover: Uniform crossover to combine parent parameters
+        - Mutation: Random perturbations with adaptive scaling
+        - Elitism: Best individuals preserved across generations
+    
+    Args:
+        model: PyTorch model with frozen layers
+        train_loader: Training data loader
+        val_loader: Validation data loader
+        device: Device to run on
+        num_generations: Number of generations to evolve
+        population_size: Number of individuals in population (should be even)
+        mutation_rate: Probability of mutating each parameter [0, 1]
+        mutation_scale: Scale of mutation noise
+        crossover_rate: Probability of performing crossover [0, 1]
+        elitism_count: Number of best individuals to preserve unchanged
+        tournament_size: Number of individuals competing in tournament selection
+        patience: Early stopping patience (generations without improvement)
+    
+    Returns:
+        History dictionary with training metrics
+    """
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    if not trainable_params:
+        print("No trainable parameters found!")
+        return {'loss': [], 'val_loss': [], 'binary_accuracy': [], 'val_binary_accuracy': []}
+    
+    print(f"GA Training with {len(trainable_params)} trainable parameter tensors")
+    print(f"Total trainable parameters: {sum(p.numel() for p in trainable_params):,}")
+    print(f"Population size: {population_size}, Generations: {num_generations}")
+    print(f"Mutation rate: {mutation_rate}, Crossover rate: {crossover_rate}, Elitism: {elitism_count}")
+    
+    # Initialize history
+    history = {'loss': [], 'val_loss': [], 'binary_accuracy': [], 'val_binary_accuracy': []}
+    loss_fn = nn.BCEWithLogitsLoss()
+    
+    # Initialize population with random parameter values
+    print("Initializing population...")
+    population = []
+    for i in range(population_size):
+        individual = []
+        for param in trainable_params:
+            param_copy = torch.nn.init.normal_(torch.empty_like(param), 0, 0.1)
+            individual.append(param_copy.clone())
+        population.append(individual)
+    
+    # Track best solution globally
+    best_val_loss = float('inf')
+    best_individual = None
+    wait = 0
+    
+    # Main genetic algorithm loop
+    for generation in range(num_generations):
+        # ===== EVALUATION =====
+        # Evaluate fitness of entire population
+        fitness_scores = []
+        population_metrics = []
+        
+        for individual in population:
+            # Load individual's parameters into model
+            for param, ind_param in zip(trainable_params, individual):
+                param.data = ind_param.data.clone()
+            
+            # Evaluate on validation set
+            model.eval()
+            val_loss = 0.0
+            v_correct = 0
+            v_total = 0
+            with torch.no_grad():
+                for xb, yb in val_loader:
+                    xb = xb.to(device)
+                    yb = yb.to(device).unsqueeze(1).float()
+                    out = model(xb)
+                    loss = loss_fn(out, yb)
+                    probs = torch.sigmoid(out)
+                    val_loss += loss.item() * xb.size(0)
+                    preds = (probs > 0.5).long()
+                    v_correct += (preds == yb.long()).sum().item()
+                    v_total += xb.size(0)
+            
+            val_loss /= max(v_total, 1)
+            val_acc = v_correct / v_total if v_total > 0 else 0.0
+            
+            # Evaluate on training set for history
+            train_loss = 0.0
+            correct = 0
+            total = 0
+            with torch.no_grad():
+                for xb, yb in train_loader:
+                    xb = xb.to(device)
+                    yb = yb.to(device).unsqueeze(1).float()
+                    out = model(xb)
+                    loss = loss_fn(out, yb)
+                    probs = torch.sigmoid(out)
+                    train_loss += loss.item() * xb.size(0)
+                    preds = (probs > 0.5).long()
+                    correct += (preds == yb.long()).sum().item()
+                    total += xb.size(0)
+            
+            train_loss /= total
+            train_acc = correct / total if total > 0 else 0.0
+            
+            fitness_scores.append(val_loss)
+            population_metrics.append((train_loss, train_acc, val_loss, val_acc))
+        
+        # Track best individual in this generation
+        best_idx = np.argmin(fitness_scores)
+        gen_best_loss = fitness_scores[best_idx]
+        gen_best_metrics = population_metrics[best_idx]
+        
+        # Update global best
+        if gen_best_loss < best_val_loss - 1e-8:
+            best_val_loss = gen_best_loss
+            best_individual = [p.clone() for p in population[best_idx]]
+            wait = 0
+        else:
+            wait += 1
+        
+        # Store metrics from best individual
+        history['loss'].append(gen_best_metrics[0])
+        history['binary_accuracy'].append(gen_best_metrics[1])
+        history['val_loss'].append(gen_best_metrics[2])
+        history['val_binary_accuracy'].append(gen_best_metrics[3])
+        
+        # Logging
+        avg_fitness = np.mean(fitness_scores)
+        print(f"Gen {generation+1}/{num_generations} - "
+              f"Best: loss={gen_best_metrics[0]:.4f}, acc={gen_best_metrics[1]:.4f}, "
+              f"val_loss={gen_best_metrics[2]:.4f}, val_acc={gen_best_metrics[3]:.4f} - "
+              f"Avg fitness: {avg_fitness:.4f} - wait: {wait}")
+        
+        # Early stopping
+        if wait >= patience:
+            print(f"Early stopping at generation {generation+1}")
+            break
+        
+        # ===== EVOLUTION =====
+        # Create next generation
+        new_population = []
+        
+        # ELITISM: Preserve best individuals unchanged
+        sorted_indices = np.argsort(fitness_scores)
+        for i in range(elitism_count):
+            elite_idx = sorted_indices[i]
+            new_population.append([p.clone() for p in population[elite_idx]])
+        
+        # Generate offspring through selection, crossover, and mutation
+        while len(new_population) < population_size:
+            # SELECTION: Tournament selection
+            # Select parent 1
+            indices1 = np.random.choice(len(population), tournament_size, replace=False)
+            tournament_fitness1 = [fitness_scores[i] for i in indices1]
+            parent1_idx = indices1[np.argmin(tournament_fitness1)]
+            parent1 = population[parent1_idx]
+            
+            # Select parent 2
+            indices2 = np.random.choice(len(population), tournament_size, replace=False)
+            tournament_fitness2 = [fitness_scores[i] for i in indices2]
+            parent2_idx = indices2[np.argmin(tournament_fitness2)]
+            parent2 = population[parent2_idx]
+            
+            # CROSSOVER: Uniform crossover
+            child1 = []
+            child2 = []
+            
+            if np.random.random() < crossover_rate:
+                # Perform crossover
+                for p1_param, p2_param in zip(parent1, parent2):
+                    mask = torch.rand_like(p1_param) > 0.5
+                    c1_param = torch.where(mask, p1_param, p2_param).clone()
+                    c2_param = torch.where(mask, p2_param, p1_param).clone()
+                    child1.append(c1_param)
+                    child2.append(c2_param)
+            else:
+                # No crossover, clone parents
+                child1 = [p.clone() for p in parent1]
+                child2 = [p.clone() for p in parent2]
+            
+            # MUTATION: Apply random perturbations with adaptive scaling
+            # Adaptive mutation: reduce scale over generations
+            adaptive_scale = mutation_scale * (1.0 - 0.5 * generation / num_generations)
+            
+            for i in range(len(child1)):
+                # Mutate child1
+                mutation_mask = torch.rand_like(child1[i]) < mutation_rate
+                noise = torch.randn_like(child1[i]) * adaptive_scale
+                child1[i] = torch.where(mutation_mask, child1[i] + noise, child1[i])
+                
+                # Mutate child2
+                mutation_mask = torch.rand_like(child2[i]) < mutation_rate
+                noise = torch.randn_like(child2[i]) * adaptive_scale
+                child2[i] = torch.where(mutation_mask, child2[i] + noise, child2[i])
+            
+            # Add offspring to new population
+            new_population.append(child1)
+            if len(new_population) < population_size:
+                new_population.append(child2)
+        
+        population = new_population
+    
+    # Load best individual into model
+    if best_individual is not None:
+        for param, best_param in zip(trainable_params, best_individual):
+            param.data = best_param.data.clone()
+        print(f"Final best validation loss: {best_val_loss:.6f}")
+    else:
+        print("Warning: No best individual found!")
+    
+    return history
 
